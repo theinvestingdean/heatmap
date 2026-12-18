@@ -164,6 +164,7 @@ DEFAULT_TICKERS = [
     "QQQ",
     "VUAG.L",
     "VWRP.L",
+    "VHVG.L",
 ]
 
 if "available_options" not in st.session_state:
@@ -241,7 +242,7 @@ if "current_profile" not in st.session_state or st.session_state.current_profile
 # Normalize any existing LSE tickers added without .L extension
 if "active_tickers" in st.session_state:
     st.session_state.active_tickers = [
-        f"{t}.L" if t in ["VWRP", "VWRL", "VUAG", "SMGB", "XNAQ", "EQQQ", "VUSA", "IITU"] else t
+        f"{t}.L" if t in ["VWRP", "VWRL", "VUAG", "VHVG", "SMGB", "XNAQ", "EQQQ", "VUSA", "IITU"] else t
         for t in st.session_state.active_tickers
     ]
 if "available_options" in st.session_state:
@@ -249,7 +250,7 @@ if "available_options" in st.session_state:
         list(
             set(
                 [
-                    f"{t}.L" if t in ["VWRP", "VWRL", "VUAG", "SMGB", "XNAQ", "EQQQ", "VUSA", "IITU"] else t
+                    f"{t}.L" if t in ["VWRP", "VWRL", "VUAG", "VHVG", "SMGB", "XNAQ", "EQQQ", "VUSA", "IITU"] else t
                     for t in st.session_state.available_options
                 ]
             )
@@ -1562,6 +1563,7 @@ KNOWN_ASSET_NAMES = {
     "ETH-USD": "Ethereum",
     "SOL-USD": "Solana",
     "VUAG.L": "Vanguard S&P 500 ETF",
+    "VHVG.L": "Vanguard Developed World",
     "EQQQ.L": "Invesco Nasdaq 100 ETF",
     "VUSA.L": "Vanguard S&P 500 ETF",
     "IITU.L": "iShares S&P 500 Info Tech",
@@ -1640,6 +1642,7 @@ WATCHLIST_DISPLAY_NAMES = {
     "VWRL.L": "Vanguard All-World (VWRL)",
     "VWRD.L": "Vanguard All-World (VWRD)",
     "VUAG.L": "Vanguard S&P 500 (VUAG)",
+    "VHVG.L": "Vanguard Dev World (VHVG)",
     "VUSA.L": "Vanguard S&P 500 (VUSA)",
     "SMGB.L": "VanEck Semi (SMGB)",
     "XNAQ.L": "Nasdaq 100 (XNAQ)",
@@ -2261,7 +2264,7 @@ with st.expander("Customise Watchlist", expanded=False):
         if st.button("Add Ticker", use_container_width=True):
             if new_ticker.strip():
                 formatted_ticker = new_ticker.strip().upper()
-                if formatted_ticker in ["VWRP", "VWRL", "VUAG", "SMGB", "XNAQ", "EQQQ", "VUSA", "IITU"]:
+                if formatted_ticker in ["VWRP", "VWRL", "VUAG", "VHVG", "SMGB", "XNAQ", "EQQQ", "VUSA", "IITU"]:
                     formatted_ticker = f"{formatted_ticker}.L"
                 if formatted_ticker not in st.session_state.available_options:
                     st.session_state.available_options.append(formatted_ticker)
@@ -2345,7 +2348,7 @@ timeframe = st.radio(
 )
 
 # 10. Asset Categorisation Definitions
-KNOWN_ETFS = {"QQQ", "SPY", "SMH", "SOXX", "SMGB.L", "XNAQ.L", "VUAG.L", "EQQQ.L", "VUSA.L", "IITU.L", "VWRP.L", "VWRL.L"}
+KNOWN_ETFS = {"QQQ", "SPY", "SMH", "SOXX", "SMGB.L", "XNAQ.L", "VUAG.L", "VHVG.L", "EQQQ.L", "VUSA.L", "IITU.L", "VWRP.L", "VWRL.L"}
 KNOWN_CRYPTO = {"BTC-USD", "ETH-USD", "SOL-USD"}
 
 def get_ticker_category(ticker, data):
