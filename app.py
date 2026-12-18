@@ -810,6 +810,11 @@ css_content = f"""
             max-width: calc((100% - 16px) / 3) !important;
             width: calc((100% - 16px) / 3) !important;
         }}
+        .heatmap-card.sized-card {{
+            flex: var(--card-grow, 1) 1 var(--card-basis-tablet, 180px) !important;
+            max-width: var(--card-max-w, 340px) !important;
+            width: auto !important;
+        }}
     }}
 
     /* 3D Tactile Card Styling with Active Typography Injection */
@@ -847,6 +852,22 @@ css_content = f"""
                     0 8px 20px rgba(250, 204, 21, 0.25);
         border-color: rgba(250, 204, 21, 0.6);
         text-decoration: none !important;
+    }}
+    .heatmap-grid.sized-grid {{
+        align-items: stretch !important;
+    }}
+    .heatmap-card.sized-card {{
+        flex: var(--card-grow, 1) 1 var(--card-basis, 175px) !important;
+        max-width: var(--card-max-w, 360px) !important;
+        width: auto !important;
+        min-height: var(--card-min-h, 135px) !important;
+        padding: 14px 10px 12px 10px !important;
+    }}
+    .heatmap-card.sized-card .card-ticker {{
+        font-size: calc(clamp(1.05rem, 1.35vw, {active_font_config['ticker_size']}) * var(--card-font-scale, 1)) !important;
+    }}
+    .heatmap-card.sized-card .card-pct {{
+        font-size: calc(clamp(1.15rem, 1.45vw, {active_font_config['pct_size']}) * var(--card-font-scale, 1)) !important;
     }}
     .card-ticker {{
         font-family: {active_font_config['family']} !important;
@@ -1117,6 +1138,11 @@ css_content = f"""
             grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
             gap: 6px !important;
         }}
+        .heatmap-grid.sized-grid {{
+            grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+            grid-auto-flow: dense !important;
+            gap: 6px !important;
+        }}
         .heatmap-card {{
             flex: initial !important;
             width: 100% !important;
@@ -1133,6 +1159,12 @@ css_content = f"""
             cursor: pointer !important;
             text-decoration: none !important;
             color: inherit !important;
+        }}
+        .heatmap-card.sized-card {{
+            grid-column: span var(--mobile-span, 2) !important;
+            min-height: var(--mobile-min-h, 128px) !important;
+            width: 100% !important;
+            max-width: 100% !important;
         }}
         .card-ticker {{
             font-size: 0.94rem !important;
@@ -2373,8 +2405,8 @@ def _render_heatmap_grid_core(
     active_tickers: list,
     is_desktop: bool = True,
 ):
-    # Action Bar inside Fragment: Clean 4-column layout with vertical alignment
-    frag_c1, frag_c2, frag_c3, frag_c4 = st.columns([1.6, 1.4, 1.1, 1.5], vertical_alignment="center")
+    # Action Bar inside Fragment: Clean 5-column layout with vertical alignment
+    frag_c1, frag_c2, frag_c3, frag_c4, frag_c5 = st.columns([1.45, 1.35, 1.0, 0.95, 1.4], vertical_alignment="center")
 
     with frag_c1:
         st.button(
@@ -2407,6 +2439,14 @@ def _render_heatmap_grid_core(
         )
 
     with frag_c4:
+        size_by_gain = st.toggle(
+            "Size by Gain",
+            value=False,
+            help="Order and scale tile sizes by gain for the selected timeframe (bigger gains = larger tiles)",
+            key="frag_toggle_size_by_gain",
+        )
+
+    with frag_c5:
         sort_by = st.selectbox(
             "Sort By",
             options=[
@@ -2448,12 +2488,14 @@ def _render_heatmap_grid_core(
             return float(val)
         return None
 
-    if sort_by == "Alphabetical (A-Z)":
+    effective_sort = "Biggest Gain" if (size_by_gain and sort_by == "Alphabetical (A-Z)") else sort_by
+
+    if effective_sort == "Alphabetical (A-Z)":
         sorted_items = sorted(
             fetched_items,
             key=lambda x: (1 if x["data"] is None else 0, x["ticker"].upper()),
         )
-    elif sort_by == "Biggest Gain":
+    elif effective_sort == "Biggest Gain":
         sorted_items = sorted(
             fetched_items,
             key=lambda x: (
@@ -2462,7 +2504,7 @@ def _render_heatmap_grid_core(
             ),
             reverse=True,
         )
-    elif sort_by == "Biggest Dip":
+    elif effective_sort == "Biggest Dip":
         sorted_items = sorted(
             fetched_items,
             key=lambda x: (
@@ -2470,7 +2512,7 @@ def _render_heatmap_grid_core(
                 get_sort_pct(x) if get_sort_pct(x) is not None else float("inf"),
             ),
         )
-    elif sort_by == "Biggest Market Cap":
+    elif effective_sort == "Biggest Market Cap":
         sorted_items = sorted(
             fetched_items,
             key=lambda x: (
@@ -2479,7 +2521,7 @@ def _render_heatmap_grid_core(
             ),
             reverse=True,
         )
-    elif sort_by == "Highest Daily Volume":
+    elif effective_sort == "Highest Daily Volume":
         sorted_items = sorted(
             fetched_items,
             key=lambda x: (
@@ -2488,7 +2530,7 @@ def _render_heatmap_grid_core(
             ),
             reverse=True,
         )
-    elif sort_by == "Closest to 52-Week High":
+    elif effective_sort == "Closest to 52-Week High":
         sorted_items = sorted(
             fetched_items,
             key=lambda x: (
@@ -2499,6 +2541,17 @@ def _render_heatmap_grid_core(
         )
     else:
         sorted_items = fetched_items
+
+    # Pre-compute min/max percentages for proportional tile sizing when Size by Gain is enabled
+    valid_pcts = []
+    if size_by_gain:
+        for _it in sorted_items:
+            _d = _it.get("data")
+            _p = _d.get(timeframe) if _d else None
+            if _p is not None and not np.isnan(_p):
+                valid_pcts.append(float(_p))
+    max_pos_pct = max([p for p in valid_pcts if p > 0], default=0.0)
+    min_neg_pct = min([p for p in valid_pcts if p <= 0], default=0.0)
 
     sections = {
         "EQUITIES": {"title": "Equities & Stocks", "cards": []},
@@ -2563,8 +2616,41 @@ def _render_heatmap_grid_core(
 
         asset_name = data.get("name") if data else KNOWN_ASSET_NAMES.get(ticker.upper(), ticker)
 
+        card_cls = "heatmap-card sized-card" if size_by_gain else "heatmap-card"
+        size_vars = ""
+        if size_by_gain:
+            p_num = data.get(timeframe) if data else None
+            if p_num is None or np.isnan(p_num):
+                norm = 0.0
+            elif p_num > 0 and max_pos_pct > 0:
+                norm = 0.35 + 0.65 * (float(p_num) / max_pos_pct)
+            elif p_num <= 0 and min_neg_pct < 0:
+                norm = 0.30 * (1.0 - (float(p_num) / min_neg_pct))
+            else:
+                norm = 0.30
+            norm = max(0.0, min(1.0, norm))
+
+            card_basis = int(130 + norm * 145)       # 130px (underwater) -> 275px (top gainer)
+            card_basis_tab = int(125 + norm * 115)   # 125px -> 240px on tablet
+            card_grow = round(0.75 + norm * 1.65, 2) # 0.75 -> 2.40
+            card_max_w = int(190 + norm * 190)       # 190px -> 380px
+            card_min_h = int(116 + norm * 62)        # 116px -> 178px
+            font_scale = round(0.92 + norm * 0.24, 2) # 0.92 -> 1.16
+            mobile_span = 3 if (norm >= 0.70 and p_num is not None and not np.isnan(p_num) and p_num > 0) else 2
+            mobile_min_h = int(110 + norm * 48)      # 110px -> 158px
+            size_vars = (
+                f"--card-basis: {card_basis}px; "
+                f"--card-basis-tablet: {card_basis_tab}px; "
+                f"--card-grow: {card_grow}; "
+                f"--card-max-w: {card_max_w}px; "
+                f"--card-min-h: {card_min_h}px; "
+                f"--card-font-scale: {font_scale}; "
+                f"--mobile-span: {mobile_span}; "
+                f"--mobile-min-h: {mobile_min_h}px; "
+            )
+
         card_html = (
-            f'<a href="?stock={ticker}" target="_self" class="heatmap-card" style="background-color: {bg_color}; text-decoration: none;">'
+            f'<a href="?stock={ticker}" target="_self" class="{card_cls}" style="{size_vars}background-color: {bg_color}; text-decoration: none;">'
             f'<div class="card-ticker">{ticker}</div>'
             f'<div class="card-name" title="{asset_name}">{asset_name}</div>'
             f'<div class="card-pct">{formatted_pct}</div>'
@@ -2589,9 +2675,10 @@ def _render_heatmap_grid_core(
                 f'<span class="section-badge">{count} {count_label}</span>'
                 f'</div>'
             )
+            grid_cls = "heatmap-grid sized-grid" if size_by_gain else "heatmap-grid"
             grid_markup = "".join(cards)
             section_blocks.append(
-                f'<div class="section-container">{sec_header}<div class="heatmap-grid">{grid_markup}</div></div>'
+                f'<div class="section-container">{sec_header}<div class="{grid_cls}">{grid_markup}</div></div>'
             )
 
     all_sections_html = "".join(section_blocks)
