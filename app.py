@@ -854,13 +854,13 @@ css_content = f"""
         text-decoration: none !important;
     }}
     .heatmap-grid.sized-grid {{
-        align-items: stretch !important;
+        align-items: center !important;
     }}
     .heatmap-card.sized-card {{
-        flex: var(--card-grow, 1) 1 var(--card-basis, 175px) !important;
-        max-width: var(--card-max-w, 360px) !important;
+        flex: var(--card-grow, 1) 1 var(--card-basis, 160px) !important;
+        max-width: var(--card-max-w, 560px) !important;
         width: auto !important;
-        min-height: var(--card-min-h, 135px) !important;
+        min-height: var(--card-min-h, 125px) !important;
         padding: 14px 10px 12px 10px !important;
     }}
     .heatmap-card.sized-card .card-ticker {{
@@ -2642,21 +2642,32 @@ def _render_heatmap_grid_core(
             if p_num is None or np.isnan(p_num):
                 norm = 0.0
             elif p_num > 0 and max_pos_pct > 0:
-                norm = 0.35 + 0.65 * (float(p_num) / max_pos_pct)
+                # Nonlinear curve gives dramatic visual separation between 180%+ leaders and 20-35% gainers
+                ratio = float(p_num) / max_pos_pct
+                norm = 0.14 + 0.86 * (ratio ** 0.85)
             elif p_num <= 0 and min_neg_pct < 0:
-                norm = 0.30 * (1.0 - (float(p_num) / min_neg_pct))
+                # Underwater assets stay compact at the bottom of the scale
+                norm = 0.10 * (1.0 - (float(p_num) / min_neg_pct))
             else:
-                norm = 0.30
+                norm = 0.10
             norm = max(0.0, min(1.0, norm))
 
-            card_basis = int(130 + norm * 145)       # 130px (underwater) -> 275px (top gainer)
-            card_basis_tab = int(125 + norm * 115)   # 125px -> 240px on tablet
-            card_grow = round(0.75 + norm * 1.65, 2) # 0.75 -> 2.40
-            card_max_w = int(190 + norm * 190)       # 190px -> 380px
-            card_min_h = int(116 + norm * 62)        # 116px -> 178px
-            font_scale = round(0.92 + norm * 0.24, 2) # 0.92 -> 1.16
-            mobile_span = 3 if (norm >= 0.70 and p_num is not None and not np.isnan(p_num) and p_num > 0) else 2
-            mobile_min_h = int(110 + norm * 48)      # 110px -> 158px
+            card_basis = int(118 + (norm ** 1.25) * 340)    # 118px (underwater) -> 458px (top leader)
+            card_basis_tab = int(110 + (norm ** 1.2) * 260) # 110px -> 370px on tablet
+            card_grow = round(0.5 + (norm ** 1.2) * 2.8, 2) # 0.50 -> 3.30
+            card_max_w = int(card_basis * 1.35)             # Prevents small cards from over-stretching
+            card_min_h = int(106 + (norm ** 1.15) * 124)    # 106px -> 230px
+            font_scale = round(0.86 + norm * 0.54, 2)       # 0.86 -> 1.40
+            if p_num is not None and not np.isnan(p_num) and p_num > 0:
+                if norm >= 0.72:
+                    mobile_span = 6
+                elif norm >= 0.36:
+                    mobile_span = 3
+                else:
+                    mobile_span = 2
+            else:
+                mobile_span = 2
+            mobile_min_h = int(104 + norm * 66)             # 104px -> 170px
             size_vars = (
                 f"--card-basis: {card_basis}px; "
                 f"--card-basis-tablet: {card_basis_tab}px; "
