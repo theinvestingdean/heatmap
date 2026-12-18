@@ -1750,11 +1750,18 @@ def fetch_ticker_data(ticker):
             return None
 
         current_price = float(hist["Close"].iloc[-1])
+        first_dt = hist.index[0]
         last_dt = hist.index[-1]
+        listed_since = first_dt.strftime("%b '%y")
 
-        def get_historical_close(target_dt):
+        def get_historical_close(target_dt, tolerance_days=10):
             past = hist[hist.index <= target_dt]
-            return float(past["Close"].iloc[-1]) if not past.empty else float(hist["Close"].iloc[0])
+            if not past.empty:
+                return float(past["Close"].iloc[-1])
+            # Allow a small grace window for weekends/holidays at the boundary of 5Y history
+            if first_dt <= target_dt + pd.Timedelta(days=tolerance_days):
+                return float(hist["Close"].iloc[0])
+            return None
 
         # 1D: Return compared to previous trading day's closing price
         p_1d = float(hist["Close"].iloc[-2])
@@ -1776,8 +1783,10 @@ def fetch_ticker_data(ticker):
         prev_year_df = hist[hist.index.year < cur_year]
         if not prev_year_df.empty:
             p_ytd = float(prev_year_df["Close"].iloc[-1])
-        else:
+        elif first_dt <= pd.Timestamp(year=cur_year, month=1, day=10, tz=first_dt.tz):
             p_ytd = float(hist["Close"].iloc[0])
+        else:
+            p_ytd = None
 
         # 1Y: Return compared to 1 calendar year ago (closest trading session on or before)
         p_1y = get_historical_close(last_dt - pd.DateOffset(years=1))
@@ -1935,14 +1944,19 @@ def fetch_ticker_data(ticker):
             sector_str = "Aerospace & Defense"
             industry_str = "Commercial Spaceflight & Satellite"
 
-        r_1d = ((current_price - p_1d) / p_1d) * 100.0 if p_1d > 0 and not np.isnan(p_1d) else 0.0
-        r_1w = ((current_price - p_1w) / p_1w) * 100.0 if p_1w > 0 and not np.isnan(p_1w) else 0.0
-        r_1m = ((current_price - p_1m) / p_1m) * 100.0 if p_1m > 0 and not np.isnan(p_1m) else 0.0
-        r_3m = ((current_price - p_3m) / p_3m) * 100.0 if p_3m > 0 and not np.isnan(p_3m) else 0.0
-        r_6m = ((current_price - p_6m) / p_6m) * 100.0 if p_6m > 0 and not np.isnan(p_6m) else 0.0
-        r_ytd = ((current_price - p_ytd) / p_ytd) * 100.0 if p_ytd > 0 and not np.isnan(p_ytd) else 0.0
-        r_1y = ((current_price - p_1y) / p_1y) * 100.0 if p_1y > 0 and not np.isnan(p_1y) else 0.0
-        r_5y = ((current_price - p_5y) / p_5y) * 100.0 if p_5y > 0 and not np.isnan(p_5y) else 0.0
+        def calc_return(past_price):
+            if past_price is not None and past_price > 0 and not np.isnan(past_price):
+                return ((current_price - past_price) / past_price) * 100.0
+            return None
+
+        r_1d = calc_return(p_1d)
+        r_1w = calc_return(p_1w)
+        r_1m = calc_return(p_1m)
+        r_3m = calc_return(p_3m)
+        r_6m = calc_return(p_6m)
+        r_ytd = calc_return(p_ytd)
+        r_1y = calc_return(p_1y)
+        r_5y = calc_return(p_5y)
 
         return {
             "name": format_display_name(ticker, info),
@@ -1950,6 +1964,7 @@ def fetch_ticker_data(ticker):
             "price": current_price,
             "currency": currency,
             "quote_type": str(quote_type).upper(),
+            "listed_since": listed_since,
             "1D": r_1d,
             "1 Day": r_1d,
             "1W": r_1w,
@@ -2570,10 +2585,13 @@ def _render_heatmap_grid_core(
             if pct_val is None or np.isnan(pct_val):
                 bg_color = "#222222"
                 formatted_pct = "N/A"
+                listed_since_str = data.get("listed_since")
+                listed_note = f'<div style="font-size: 0.62rem; color: #94A3B8; font-weight: 600; margin-top: 2px;">Listed {listed_since_str}</div>' if listed_since_str else ""
             else:
                 bg_color = get_heat_color(pct_val)
                 prefix = "+" if pct_val > 0 else ""
                 formatted_pct = f"{prefix}{pct_val:.2f}%"
+                listed_note = ""
 
             if price_val is None or np.isnan(price_val):
                 formatted_price = "Unavailable"
@@ -2613,6 +2631,7 @@ def _render_heatmap_grid_core(
             formatted_pct = "N/A"
             formatted_price = "Unavailable"
             ext_markup = ""
+            listed_note = ""
 
         asset_name = data.get("name") if data else KNOWN_ASSET_NAMES.get(ticker.upper(), ticker)
 
@@ -2655,6 +2674,7 @@ def _render_heatmap_grid_core(
             f'<div class="card-name" title="{asset_name}">{asset_name}</div>'
             f'<div class="card-pct">{formatted_pct}</div>'
             f'<div class="card-price">{formatted_price}</div>'
+            f'{listed_note}'
             f'{ext_markup}'
             f'</a>'
         )
