@@ -1743,7 +1743,30 @@ def fetch_ticker_data(ticker):
         hist = t.history(period="5y", auto_adjust=False)
         if hist.empty:
             return None
-        # Discard any incomplete or provisional candles where Close is missing or zero (common in delayed ETF reporting)
+        # Merge any newer daily candles from 5d history (Yahoo's 5y endpoint can lag by 1 day on LSE ETFs)
+        try:
+            hist_5d = t.history(period="5d", auto_adjust=False)
+            if not hist_5d.empty:
+                hist = pd.concat([hist, hist_5d])
+                hist = hist[~hist.index.duplicated(keep="last")].sort_index()
+        except Exception:
+            pass
+        # If the latest trading day's candle exists but Yahoo left Close as NaN (common on LSE ETFs),
+        # fill it from fast_info.lastPrice so last_dt stays on the true latest trading session.
+        if not hist.empty and pd.isna(hist["Close"].iloc[-1]):
+            try:
+                fi_last = getattr(t.fast_info, "last_price", None) or t.fast_info.get("lastPrice")
+                valid_closes = hist["Close"].dropna()
+                if fi_last and fi_last > 0 and not valid_closes.empty:
+                    ref_close = float(valid_closes.iloc[-1])
+                    fi_val = float(fi_last)
+                    if 0.2 * ref_close <= fi_val <= 5.0 * ref_close:
+                        hist.iloc[-1, hist.columns.get_loc("Close")] = fi_val
+                    elif 0.2 * ref_close <= (fi_val / 100.0) <= 5.0 * ref_close:
+                        hist.iloc[-1, hist.columns.get_loc("Close")] = fi_val / 100.0
+            except Exception:
+                pass
+        # Discard any remaining incomplete or provisional candles where Close is missing or zero
         hist = hist.dropna(subset=["Close"])
         hist = hist[hist["Close"] > 0]
         if hist.empty or len(hist) < 2:
