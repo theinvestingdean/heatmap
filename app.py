@@ -1,7 +1,10 @@
+import concurrent.futures
 import datetime
 import json
 import os
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
 import numpy as np
@@ -677,18 +680,31 @@ css_content = f"""
         font-weight: 800 !important;
     }}
 
-    /* Native Action Buttons */
+    /* Native Action Buttons (Mobile Touch & iOS Safari Single-Tap Safe) */
     .stButton button {{
         background-color: #141416 !important;
         color: #FFFFFF !important;
         border: 1px solid #2E2E34 !important;
         border-radius: 6px !important;
         font-weight: 600 !important;
-        transition: all 0.2s ease !important;
+        min-height: 42px !important;
+        touch-action: manipulation !important;
+        -webkit-tap-highlight-color: rgba(250, 204, 21, 0.25) !important;
+        user-select: none !important;
+        cursor: pointer !important;
+        transition: transform 0.1s ease, border-color 0.15s ease, background-color 0.15s ease !important;
     }}
-    .stButton button:hover {{
+    @media (hover: hover) and (pointer: fine) {{
+        .stButton button:hover {{
+            border-color: #FACC15 !important;
+            color: #FACC15 !important;
+        }}
+    }}
+    .stButton button:active {{
         border-color: #FACC15 !important;
         color: #FACC15 !important;
+        background-color: #1F1F24 !important;
+        transform: scale(0.98) !important;
     }}
 
     /* =========================================================
@@ -1734,45 +1750,186 @@ def search_tickers(query: str):
     except Exception:
         return []
 
-# 6. Market Data Fetcher with Pre/Post Market Extended Pricing
-@st.cache_data(ttl=60)
-def fetch_ticker_data(ticker):
+# 6. Market Data Fetcher with Live Intraday 1m Chart, 15m Backfill & Parallel Execution
+_FUNDAMENTALS_CACHE = {}
+_FUNDAMENTALS_LOCK = threading.Lock()
+_FUNDAMENTALS_TTL = 3600  # 1 hour cache for slow static fundamentals (market cap, P/E, sector)
+
+
+def _get_cached_fundamentals(ticker: str, need_full_info: bool = False) -> dict:
+    t_key = ticker.upper()
+    now_ts = time.time()
+    with _FUNDAMENTALS_LOCK:
+        cached = _FUNDAMENTALS_CACHE.get(t_key)
+        if cached and (now_ts - cached["ts"] < _FUNDAMENTALS_TTL):
+            if not need_full_info or cached.get("has_full"):
+                return cached["data"]
+
+    data = {}
     try:
         t = yf.Ticker(ticker)
-        # Fetch 5Y history with nominal prices (matching Yahoo Finance web UI)
-        hist = t.history(period="5y", auto_adjust=False)
-        if hist.empty:
-            return None
-        # Merge any newer daily candles from 5d history (Yahoo's 5y endpoint can lag by 1 day on LSE ETFs)
-        try:
-            hist_5d = t.history(period="5d", auto_adjust=False)
-            if not hist_5d.empty:
-                hist = pd.concat([hist, hist_5d])
-                hist = hist[~hist.index.duplicated(keep="last")].sort_index()
-        except Exception:
-            pass
-        # If the latest trading day's candle exists but Yahoo left Close as NaN (common on LSE ETFs),
-        # fill it from fast_info.lastPrice so last_dt stays on the true latest trading session.
-        if not hist.empty and pd.isna(hist["Close"].iloc[-1]):
+        if need_full_info:
+            info = t.info if hasattr(t, "info") else {}
+            if isinstance(info, dict):
+                data.update(info)
+        if not data.get("marketCap"):
             try:
-                fi_last = getattr(t.fast_info, "last_price", None) or t.fast_info.get("lastPrice")
-                valid_closes = hist["Close"].dropna()
-                if fi_last and fi_last > 0 and not valid_closes.empty:
-                    ref_close = float(valid_closes.iloc[-1])
-                    fi_val = float(fi_last)
-                    if 0.2 * ref_close <= fi_val <= 5.0 * ref_close:
-                        hist.iloc[-1, hist.columns.get_loc("Close")] = fi_val
-                    elif 0.2 * ref_close <= (fi_val / 100.0) <= 5.0 * ref_close:
-                        hist.iloc[-1, hist.columns.get_loc("Close")] = fi_val / 100.0
+                mc = getattr(t.fast_info, "market_cap", None) or t.fast_info.get("marketCap")
+                if mc:
+                    data["marketCap"] = float(mc)
             except Exception:
                 pass
-        # Discard any remaining incomplete or provisional candles where Close is missing or zero
-        hist = hist.dropna(subset=["Close"])
-        hist = hist[hist["Close"] > 0]
-        if hist.empty or len(hist) < 2:
+        if not data.get("currency"):
+            try:
+                curr = getattr(t.fast_info, "currency", None) or t.fast_info.get("currency")
+                if curr:
+                    data["currency"] = curr
+            except Exception:
+                pass
+        if not data.get("quoteType"):
+            try:
+                qt = getattr(t.fast_info, "quote_type", None) or t.fast_info.get("quoteType")
+                if qt:
+                    data["quoteType"] = qt
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    with _FUNDAMENTALS_LOCK:
+        prev = _FUNDAMENTALS_CACHE.get(t_key, {}).get("data", {})
+        merged = {**prev, **data}
+        _FUNDAMENTALS_CACHE[t_key] = {
+            "ts": now_ts,
+            "has_full": need_full_info or _FUNDAMENTALS_CACHE.get(t_key, {}).get("has_full", False),
+            "data": merged,
+        }
+        return merged
+
+
+def _fetch_single_ticker_raw(ticker: str, need_full_info: bool = False):
+    try:
+        t = yf.Ticker(ticker)
+
+        # 1. Fetch live 1D / 1m intraday chart + authoritative 1D metadata FIRST
+        # (Yahoo's v8 chart endpoint is never blocked on Cloud IPs and updates tick-by-tick for LSE & US)
+        hist_1d = pd.DataFrame()
+        meta_1d = {}
+        try:
+            hist_1d = t.history(period="1d", interval="1m", prepost=True, auto_adjust=False)
+            meta_1d = dict(t.get_history_metadata() or {})
+        except Exception:
+            meta_1d = {}
+
+        # 2. Fetch 5Y daily history with nominal prices
+        hist = t.history(period="5y", auto_adjust=False)
+        if hist.empty and hist_1d.empty:
             return None
 
-        current_price = float(hist["Close"].iloc[-1])
+        # 3. Backfill missing recent daily sessions from 5d / 15m intraday bars
+        # (Fixes Yahoo Finance's LSE ETF bug where recent trading days are missing or NaN in the 1d OHLCV table)
+        try:
+            hist_15m = t.history(period="5d", interval="15m", prepost=False, auto_adjust=False)
+            if not hist_15m.empty and "Close" in hist_15m.columns:
+                h15_valid = hist_15m.dropna(subset=["Close"])
+                h15_valid = h15_valid[h15_valid["Close"] > 0]
+                if not h15_valid.empty:
+                    daily_15 = h15_valid.resample("1D").agg({
+                        "Open": "first",
+                        "High": "max",
+                        "Low": "min",
+                        "Close": "last",
+                        "Volume": "sum",
+                    }).dropna(subset=["Close"])
+                    daily_15 = daily_15[daily_15["Close"] > 0]
+                    if hist.empty:
+                        hist = daily_15
+                    else:
+                        existing_dates = set(hist.dropna(subset=["Close"]).index.date)
+                        missing_rows = [row for idx, row in daily_15.iterrows() if idx.date() not in existing_dates]
+                        if missing_rows:
+                            missing_df = pd.DataFrame(missing_rows)
+                            if hist.index.tz is not None and missing_df.index.tz is not None:
+                                missing_df.index = missing_df.index.tz_convert(hist.index.tz)
+                            for col in hist.columns:
+                                if col not in missing_df.columns:
+                                    missing_df[col] = 0.0
+                            hist = pd.concat([hist, missing_df[hist.columns]]).sort_index()
+        except Exception:
+            pass
+
+        # Discard any incomplete or provisional rows where Close is missing or zero
+        hist = hist.dropna(subset=["Close"])
+        hist = hist[hist["Close"] > 0]
+        if hist.empty:
+            return None
+
+        # 4. Anchor current_price and today's active session date from authoritative 1D metadata / 1m bars
+        periods = meta_1d.get("currentTradingPeriod", {}) if meta_1d else {}
+        now_utc = pd.Timestamp.now(tz="UTC")
+        reg_info = periods.get("regular", {})
+        pre_info = periods.get("pre", {})
+        post_info = periods.get("post", {})
+
+        is_reg_open = (reg_info.get("start") <= now_utc <= reg_info.get("end")) if (reg_info.get("start") and reg_info.get("end")) else False
+        is_pre = (pre_info.get("start") <= now_utc < pre_info.get("end")) if (pre_info.get("start") and pre_info.get("end")) else False
+        is_post = (post_info.get("start") <= now_utc <= post_info.get("end")) if (post_info.get("start") and post_info.get("end")) else False
+
+        reg_p = meta_1d.get("regularMarketPrice")
+        reg_t = meta_1d.get("regularMarketTime")
+
+        # If regular session is currently open and 1m candles have an even newer regular print, check it
+        if is_reg_open and not hist_1d.empty and "Close" in hist_1d.columns and reg_info.get("start") and reg_info.get("end"):
+            try:
+                reg_1m = hist_1d[(hist_1d.index >= reg_info["start"]) & (hist_1d.index <= reg_info["end"])]["Close"].dropna()
+                if not reg_1m.empty and float(reg_1m.iloc[-1]) > 0:
+                    if not reg_p or reg_1m.index[-1] > pd.Timestamp(reg_t):
+                        reg_p = float(reg_1m.iloc[-1])
+                        reg_t = reg_1m.index[-1]
+            except Exception:
+                pass
+
+        ref_hist_close = float(hist["Close"].iloc[-1])
+        reg_day_ts = None
+        if reg_p and float(reg_p) > 0:
+            cand_p = float(reg_p)
+            # Align unit scale if metadata and history ever differ by 100x (GBp vs GBP)
+            if 0.2 * ref_hist_close <= cand_p <= 5.0 * ref_hist_close:
+                current_price = cand_p
+            elif 0.2 * ref_hist_close <= (cand_p / 100.0) <= 5.0 * ref_hist_close:
+                current_price = cand_p / 100.0
+            elif 0.2 * ref_hist_close <= (cand_p * 100.0) <= 5.0 * ref_hist_close:
+                current_price = cand_p * 100.0
+            else:
+                current_price = cand_p
+
+            if reg_t is not None:
+                try:
+                    reg_dt = pd.Timestamp(reg_t)
+                    if hist.index.tz is not None:
+                        reg_dt = reg_dt.tz_convert(hist.index.tz) if reg_dt.tz is not None else reg_dt.tz_localize(hist.index.tz)
+                    reg_day_ts = reg_dt.normalize()
+                    last_hist_day = hist.index[-1].normalize()
+                    if reg_day_ts > last_hist_day:
+                        new_row = hist.iloc[[-1]].copy()
+                        new_row.index = pd.DatetimeIndex([reg_day_ts])
+                        new_row["Close"] = current_price
+                        new_row["Open"] = current_price
+                        new_row["High"] = float(meta_1d.get("regularMarketDayHigh") or current_price)
+                        new_row["Low"] = float(meta_1d.get("regularMarketDayLow") or current_price)
+                        if "Volume" in new_row.columns:
+                            new_row["Volume"] = float(meta_1d.get("regularMarketVolume") or 0.0)
+                        hist = pd.concat([hist, new_row]).sort_index()
+                    elif reg_day_ts == last_hist_day:
+                        hist.iloc[-1, hist.columns.get_loc("Close")] = current_price
+                except Exception:
+                    pass
+        else:
+            current_price = ref_hist_close
+
+        if len(hist) < 2 and not (meta_1d.get("previousClose") or meta_1d.get("chartPreviousClose")):
+            return None
+
         first_dt = hist.index[0]
         last_dt = hist.index[-1]
         listed_since = first_dt.strftime("%b '%y")
@@ -1786,8 +1943,38 @@ def fetch_ticker_data(ticker):
                 return float(hist["Close"].iloc[0])
             return None
 
-        # 1D: Return compared to previous trading day's closing price
-        p_1d = float(hist["Close"].iloc[-2])
+        # 5. Exact 1D Previous Close: use authoritative 1D chart previousClose when regular session belongs to current period
+        p_1d = None
+        prev_c = meta_1d.get("previousClose") or meta_1d.get("chartPreviousClose")
+        period_day_ts = None
+        if reg_info.get("start"):
+            try:
+                p_dt = pd.Timestamp(reg_info["start"])
+                if hist.index.tz is not None:
+                    p_dt = p_dt.tz_convert(hist.index.tz) if p_dt.tz is not None else p_dt.tz_localize(hist.index.tz)
+                period_day_ts = p_dt.normalize()
+            except Exception:
+                period_day_ts = None
+
+        # Check if market hasn't opened today yet and Yahoo already rolled previousClose to yesterday's close
+        rolled_pre_open = (
+            reg_day_ts is not None
+            and period_day_ts is not None
+            and reg_day_ts < period_day_ts
+            and prev_c is not None
+            and abs(float(prev_c) - current_price) < 1e-4
+        )
+        if prev_c and float(prev_c) > 0 and not rolled_pre_open:
+            pv = float(prev_c)
+            if 0.2 * current_price <= pv <= 5.0 * current_price:
+                p_1d = pv
+            elif 0.2 * current_price <= (pv / 100.0) <= 5.0 * current_price:
+                p_1d = pv / 100.0
+            elif 0.2 * current_price <= (pv * 100.0) <= 5.0 * current_price:
+                p_1d = pv * 100.0
+
+        if p_1d is None:
+            p_1d = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else current_price
 
         # 1W: Return compared to 7 calendar days ago (closest trading session on or before)
         p_1w = get_historical_close(last_dt - pd.Timedelta(days=7))
@@ -1817,9 +2004,12 @@ def fetch_ticker_data(ticker):
         # 5Y: Return compared to 5 calendar years ago (closest trading session on or before)
         p_5y = get_historical_close(last_dt - pd.DateOffset(years=5))
 
-        # Determine currency and detect whether quote is in pence (GBp) or pounds (GBP)
-        info = t.info if hasattr(t, "info") else {}
-        raw_currency = getattr(t.fast_info, "currency", None) or info.get("currency", None)
+        # 6. Cached Fundamentals & Currency Detection (no blocking t.info on grid refreshes)
+        info = _get_cached_fundamentals(ticker, need_full_info=need_full_info)
+        if meta_1d.get("shortName") and "shortName" not in info:
+            info = {**info, "shortName": meta_1d.get("shortName"), "longName": meta_1d.get("longName")}
+
+        raw_currency = meta_1d.get("currency") or info.get("currency", None)
         currency = GLOBAL_CURRENCY_SYMBOLS.get(raw_currency, "£" if ticker.upper().endswith(".L") else "$")
 
         is_pence = False
@@ -1828,110 +2018,58 @@ def fetch_ticker_data(ticker):
         elif raw_currency is None and ticker.upper().endswith(".L") and current_price > 800:
             is_pence = True
 
-        # Fetch Pre-Market and Post-Market Extended Hours info (with Cloud-resilient fallback)
+        # 7. Cloud-Resilient Pre-Market & Post-Market Extended Hours (from live 1m prepost bars)
         ext_data = None
-        pre_p = info.get("preMarketPrice") if info else None
-        pre_pct = info.get("preMarketChangePercent") if info else None
-        post_p = info.get("postMarketPrice") if info else None
-        post_pct = info.get("postMarketChangePercent") if info else None
-
-        if pre_p is not None and pre_p > 0 and pre_pct is not None:
-            ext_price = float(pre_p)
-            if is_pence:
-                ext_price = ext_price / 100.0
-            ext_data = {
-                "session": "PRE",
-                "price": ext_price,
-                "pct": float(pre_pct),
-            }
-        elif post_p is not None and post_p > 0 and post_pct is not None:
-            ext_price = float(post_p)
-            if is_pence:
-                ext_price = ext_price / 100.0
-            ext_data = {
-                "session": "POST",
-                "price": ext_price,
-                "pct": float(post_pct),
-            }
-        else:
-            # Cloud-resilient fallback: t.get_history_metadata() is loaded with t.history() and NEVER blocked on cloud IPs
+        if not is_reg_open:
             try:
-                meta = t.get_history_metadata() or {}
-                periods = meta.get("currentTradingPeriod", {})
-                now_utc = pd.Timestamp.now(tz="UTC")
-                pre_info = periods.get("pre", {})
-                post_info = periods.get("post", {})
-
-                is_pre = (pre_info.get("start") <= now_utc <= pre_info.get("end")) if (pre_info.get("start") and pre_info.get("end")) else False
-                is_post = (post_info.get("start") <= now_utc <= post_info.get("end")) if (post_info.get("start") and post_info.get("end")) else False
-
-                fullday_p = meta.get("fulldayPrice")
-                fullday_pct = meta.get("fulldayChangePercent")
-                reg_p = meta.get("regularMarketPrice") or current_price
-
-                if is_pre and fullday_p and fullday_p > 0 and fullday_p != reg_p:
-                    ext_price = float(fullday_p)
-                    if is_pence:
-                        ext_price = ext_price / 100.0
-                    ext_pct = float(fullday_pct) if fullday_pct is not None else (((ext_price - current_price) / current_price) * 100.0 if current_price > 0 else 0.0)
-                    ext_data = {
-                        "session": "PRE",
-                        "price": ext_price,
-                        "pct": ext_pct,
-                    }
-                elif is_post and fullday_p and fullday_p > 0 and fullday_p != reg_p:
-                    ext_price = float(fullday_p)
-                    if is_pence:
-                        ext_price = ext_price / 100.0
-                    ext_pct = float(fullday_pct) if fullday_pct is not None else (((ext_price - current_price) / current_price) * 100.0 if current_price > 0 else 0.0)
-                    ext_data = {
-                        "session": "POST",
-                        "price": ext_price,
-                        "pct": ext_pct,
-                    }
+                if is_pre and not hist_1d.empty and pre_info.get("start"):
+                    pre_bars = hist_1d[hist_1d.index >= pre_info["start"]]["Close"].dropna()
+                    if not pre_bars.empty and float(pre_bars.iloc[-1]) > 0:
+                        raw_ext = float(pre_bars.iloc[-1])
+                        if abs(raw_ext - current_price) > 1e-5:
+                            ext_price = raw_ext / 100.0 if is_pence else raw_ext
+                            base_reg = current_price / 100.0 if is_pence else current_price
+                            ext_pct = ((ext_price - base_reg) / base_reg) * 100.0 if base_reg > 0 else 0.0
+                            ext_data = {"session": "PRE", "price": ext_price, "pct": ext_pct}
+                elif post_info.get("start") and now_utc >= post_info.get("start") and not hist_1d.empty:
+                    post_bars = hist_1d[hist_1d.index >= post_info["start"]]["Close"].dropna()
+                    if not post_bars.empty and float(post_bars.iloc[-1]) > 0:
+                        raw_ext = float(post_bars.iloc[-1])
+                        if abs(raw_ext - current_price) > 1e-5:
+                            ext_price = raw_ext / 100.0 if is_pence else raw_ext
+                            base_reg = current_price / 100.0 if is_pence else current_price
+                            ext_pct = ((ext_price - base_reg) / base_reg) * 100.0 if base_reg > 0 else 0.0
+                            ext_data = {"session": "POST", "price": ext_price, "pct": ext_pct}
             except Exception:
                 ext_data = None
 
-        # Determine whether the regular exchange market session is actively open right now
-        is_reg_open = False
-        try:
-            meta = t.get_history_metadata() or {}
-            periods = meta.get("currentTradingPeriod", {})
-            now_utc = pd.Timestamp.now(tz="UTC")
-            reg_info = periods.get("regular", {})
-            is_reg_open = (reg_info.get("start") <= now_utc <= reg_info.get("end")) if (reg_info.get("start") and reg_info.get("end")) else False
-        except Exception:
-            is_reg_open = False
-
         # Convert pence (GBp) to pounds (GBP) ONLY when the feed quotes in pence
+        def _scale_pence(val):
+            return (val / 100.0) if (is_pence and val is not None) else val
+
         if is_pence:
             current_price = current_price / 100.0
-            p_1d = p_1d / 100.0
-            p_1w = p_1w / 100.0
-            p_1m = p_1m / 100.0
-            p_3m = p_3m / 100.0
-            p_6m = p_6m / 100.0
-            p_ytd = p_ytd / 100.0
-            p_1y = p_1y / 100.0
-            p_5y = p_5y / 100.0
+            p_1d = _scale_pence(p_1d)
+            p_1w = _scale_pence(p_1w)
+            p_1m = _scale_pence(p_1m)
+            p_3m = _scale_pence(p_3m)
+            p_6m = _scale_pence(p_6m)
+            p_ytd = _scale_pence(p_ytd)
+            p_1y = _scale_pence(p_1y)
+            p_5y = _scale_pence(p_5y)
 
-        quote_type = getattr(t.fast_info, "quote_type", None) or info.get("quoteType", "EQUITY")
-        if not quote_type:
-            quote_type = "EQUITY"
+        quote_type = meta_1d.get("instrumentType") or info.get("quoteType", "EQUITY") or "EQUITY"
+        market_cap = float(info.get("marketCap", 0) or 0)
 
-        # Market Cap from yf.Ticker(ticker).info
-        market_cap = float(info.get("marketCap", 0) or getattr(t.fast_info, "market_cap", 0) or 0)
-
-        # Volume & 52-Week High/Low (Speed Optimization: Extracted directly from historical dataframe)
-        daily_volume = float(hist["Volume"].iloc[-1]) if ("Volume" in hist.columns and not pd.isna(hist["Volume"].iloc[-1])) else 0.0
+        daily_volume = float(meta_1d.get("regularMarketVolume") or (hist["Volume"].iloc[-1] if ("Volume" in hist.columns and not pd.isna(hist["Volume"].iloc[-1])) else 0.0) or 0.0)
 
         dt_1y = last_dt - pd.DateOffset(years=1)
         hist_1y = hist[hist.index >= dt_1y]
-        fifty_two_week_high = float(hist_1y["High"].max()) if not hist_1y.empty else float(hist["High"].max())
-        fifty_two_week_low = float(hist_1y["Low"].min()) if not hist_1y.empty else float(hist["Low"].min())
+        fifty_two_week_high = float(meta_1d.get("fiftyTwoWeekHigh") or (hist_1y["High"].max() if not hist_1y.empty else hist["High"].max()))
+        fifty_two_week_low = float(meta_1d.get("fiftyTwoWeekLow") or (hist_1y["Low"].min() if not hist_1y.empty else hist["Low"].min()))
 
-        day_low = float(hist["Low"].iloc[-1]) if ("Low" in hist.columns and not pd.isna(hist["Low"].iloc[-1])) else current_price
-        day_high = float(hist["High"].iloc[-1]) if ("High" in hist.columns and not pd.isna(hist["High"].iloc[-1])) else current_price
+        day_low = float(meta_1d.get("regularMarketDayLow") or (hist["Low"].iloc[-1] if ("Low" in hist.columns and not pd.isna(hist["Low"].iloc[-1])) else (current_price * 100.0 if is_pence else current_price)))
+        day_high = float(meta_1d.get("regularMarketDayHigh") or (hist["High"].iloc[-1] if ("High" in hist.columns and not pd.isna(hist["High"].iloc[-1])) else (current_price * 100.0 if is_pence else current_price)))
 
         if is_pence:
             fifty_two_week_high = fifty_two_week_high / 100.0
@@ -1943,7 +2081,6 @@ def fetch_ticker_data(ticker):
 
         avg_volume = float(info.get("averageVolume") or info.get("averageVolume10days") or (hist["Volume"].tail(30).mean() if "Volume" in hist.columns else 0.0) or 0.0)
 
-        # Fundamentals & Valuation
         trailing_pe = info.get("trailingPE")
         forward_pe = info.get("forwardPE")
         div_yield = info.get("dividendYield") or info.get("trailingAnnualDividendYield")
@@ -1953,7 +2090,6 @@ def fetch_ticker_data(ticker):
             sector_str = "ETF / Index Fund" if quote_type == "ETF" else ("Digital Asset" if quote_type == "CRYPTOCURRENCY" else "Equity")
         industry_str = info.get("industry") or info.get("category") or ("Index Basket" if quote_type == "ETF" else "")
 
-        # Analyst Consensus
         target_mean_price = info.get("targetMeanPrice") or info.get("targetMedianPrice")
         if target_mean_price is not None and is_pence and target_mean_price > 800:
             target_mean_price = target_mean_price / 100.0
@@ -1961,7 +2097,6 @@ def fetch_ticker_data(ticker):
         rec_key = info.get("recommendationKey")
         num_analysts = info.get("numberOfAnalystOpinions")
 
-        # Ensure accurate market cap for SpaceX (SPCX): $1.94 Trillion
         if ticker.upper() == "SPCX":
             market_cap = 1_940_000_000_000.0
             sector_str = "Aerospace & Defense"
@@ -2029,6 +2164,21 @@ def fetch_ticker_data(ticker):
         return None
 
 
+@st.cache_data(ttl=45, show_spinner=False)
+def fetch_ticker_data(ticker: str, need_full_info: bool = False):
+    return _fetch_single_ticker_raw(ticker, need_full_info=need_full_info)
+
+
+@st.cache_data(ttl=45, show_spinner=False)
+def fetch_watchlist_batch(tickers_tuple: tuple, refresh_nonce: int = 0) -> list:
+    if not tickers_tuple:
+        return []
+    workers = min(8, max(1, len(tickers_tuple)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(executor.map(lambda sym: _fetch_single_ticker_raw(sym, need_full_info=False), tickers_tuple))
+    return [{"ticker": sym, "data": res} for sym, res in zip(tickers_tuple, results)]
+
+
 # Helper Formatting Utilities for Asset Modal
 def format_market_cap_str(mc, curr="$"):
     if not mc or mc <= 0 or np.isnan(mc):
@@ -2064,10 +2214,10 @@ def format_div_yield_str(val):
     return f"{val:.2f}%"
 
 
-# 6b. Institutional Asset Breakdown Modal Dialog (@st.dialog)
-@st.dialog("Institutional Asset Overview", width="small")
+# 6b. Asset Breakdown Modal Dialog (@st.dialog)
+@st.dialog("Asset Overview", width="small")
 def show_stock_breakdown_dialog(ticker: str):
-    data = fetch_ticker_data(ticker)
+    data = fetch_ticker_data(ticker, need_full_info=True)
     if not data:
         st.error(f"Unable to retrieve market data for {ticker}.")
         if st.button("✕ Close", key="close_modal_err", use_container_width=True):
@@ -2084,7 +2234,8 @@ def show_stock_breakdown_dialog(ticker: str):
     sec_ind = f"{sector} • {industry}" if (sector and industry) else (sector or industry)
 
     # 1D return
-    r_1d = data.get("1D", 0.0)
+    raw_r_1d = data.get("1D")
+    r_1d = float(raw_r_1d) if (raw_r_1d is not None and not np.isnan(raw_r_1d)) else 0.0
     sign_1d = "+" if r_1d > 0 else ""
     clr_1d = "#22C55E" if r_1d > 0 else ("#EF4444" if r_1d < 0 else "#94A3B8")
 
@@ -2432,37 +2583,50 @@ def get_ticker_category(ticker, data):
         return "EQUITIES"
 
 # 11. Asynchronous Fragment Rendering for Dynamic Heat Map Grid
-def on_refresh_market_data():
+def _trigger_live_refresh():
     fetch_ticker_data.clear()
-    st.cache_data.clear()
+    fetch_watchlist_batch.clear()
+    st.session_state["refresh_nonce"] = st.session_state.get("refresh_nonce", 0) + 1
     st.session_state["just_refreshed_data"] = True
+
 
 def _render_heatmap_grid_core(
     timeframe: str,
     card_font: str,
     active_tickers: list,
-    is_desktop: bool = True,
 ):
+    if "refresh_nonce" not in st.session_state:
+        st.session_state["refresh_nonce"] = 0
+
     # Action Bar inside Fragment: Clean 5-column layout with vertical alignment
     frag_c1, frag_c2, frag_c3, frag_c4, frag_c5 = st.columns([1.45, 1.35, 1.0, 0.95, 1.4], vertical_alignment="center")
 
     with frag_c1:
-        st.button(
+        if st.button(
             "🔄 Refresh Market Data",
-            on_click=on_refresh_market_data,
             use_container_width=True,
             key="frag_refresh_btn",
-        )
+        ):
+            _trigger_live_refresh()
+            st.rerun()
+
+    just_refreshed = st.session_state.get("just_refreshed_data", False)
+    if just_refreshed:
+        st.session_state["just_refreshed_data"] = False
 
     with frag_c2:
         now_str = datetime.datetime.now().strftime("%b %d, %I:%M:%S %p")
-        auto_label = '<span style="color: #64748B; font-size: 0.68rem; margin-left: 2px;">(Auto 3m)</span>' if is_desktop else ""
+        refreshed_pill = (
+            '<span style="background: rgba(34,197,94,0.18); color: #4ADE80; border: 1px solid rgba(34,197,94,0.45); font-weight: 700; font-size: 0.68rem; padding: 1px 6px; border-radius: 4px;">✓ Live</span>'
+            if just_refreshed
+            else '<span style="color: #64748B; font-size: 0.68rem; margin-left: 2px;">(Auto 2m)</span>'
+        )
         st.markdown(
             f"""
             <div style="display: flex; align-items: center; justify-content: center; height: 38px; gap: 6px; font-size: 0.78rem; color: #FFFFFF; white-space: nowrap;">
                 <span style="background: #FACC15; color: #000000; font-weight: 800; padding: 2px 6px; border-radius: 4px;">SNAPSHOT</span>
                 <span>{now_str}</span>
-                {auto_label}
+                {refreshed_pill}
             </div>
             """,
             unsafe_allow_html=True,
@@ -2501,16 +2665,15 @@ def _render_heatmap_grid_core(
             help="Sort heat map tiles dynamically",
         )
 
-    if st.session_state.get("just_refreshed_data", False):
-        st.session_state["just_refreshed_data"] = False
-        st.toast("Market data refreshed successfully!", icon="✅")
+    if just_refreshed:
+        st.toast("Live market data refreshed!", icon="✅")
 
-    # Pre-fetch and Sort Logic
-    with st.spinner("Fetching latest live market data..."):
-        fetched_items = []
-        for ticker in active_tickers:
-            t_data = fetch_ticker_data(ticker)
-            fetched_items.append({"ticker": ticker, "data": t_data})
+    # Parallel Pre-fetch (~2 seconds across all 23+ assets)
+    with st.spinner("Refreshing live market quotes..."):
+        fetched_items = fetch_watchlist_batch(
+            tuple(active_tickers),
+            refresh_nonce=st.session_state.get("refresh_nonce", 0),
+        )
 
     def get_sort_pct(x):
         d = x.get("data")
@@ -2767,33 +2930,15 @@ def _render_heatmap_grid_core(
         unsafe_allow_html=True,
     )
 
-# 12. Top-Level Fragment Definitions (Desktop Auto-refreshes every 3 mins; Mobile on-demand)
-@st.fragment(run_every=180)
-def render_heatmap_desktop(timeframe: str, card_font: str, active_tickers: list):
-    _render_heatmap_grid_core(timeframe, card_font, active_tickers, is_desktop=True)
+# 12. Unified Live Fragment Definition (Auto-refreshes every 2 mins on Desktop & Mobile)
+@st.fragment(run_every=120)
+def render_heatmap_live(timeframe: str, card_font: str, active_tickers: list):
+    _render_heatmap_grid_core(timeframe, card_font, active_tickers)
 
-@st.fragment
-def render_heatmap_mobile(timeframe: str, card_font: str, active_tickers: list):
-    _render_heatmap_grid_core(timeframe, card_font, active_tickers, is_desktop=False)
 
-# 13. Render Heatmap Fragment with Synchronised State
-ua = ""
-try:
-    ua = st.context.headers.get("user-agent", "").lower()
-except Exception:
-    ua = ""
-
-is_mobile = any(m in ua for m in ["mobile", "android", "iphone", "ipad", "ipod", "phone"])
-
-if is_mobile:
-    render_heatmap_mobile(
-        timeframe=timeframe,
-        card_font=st.session_state.card_font,
-        active_tickers=st.session_state.active_tickers,
-    )
-else:
-    render_heatmap_desktop(
-        timeframe=timeframe,
-        card_font=st.session_state.card_font,
-        active_tickers=st.session_state.active_tickers,
-    )
+# 13. Render Heatmap Fragment
+render_heatmap_live(
+    timeframe=timeframe,
+    card_font=st.session_state.card_font,
+    active_tickers=st.session_state.active_tickers,
+)
