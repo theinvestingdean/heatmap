@@ -2018,28 +2018,56 @@ def _fetch_single_ticker_raw(ticker: str, need_full_info: bool = False):
         elif raw_currency is None and ticker.upper().endswith(".L") and current_price > 800:
             is_pence = True
 
-        # 7. Cloud-Resilient Pre-Market & Post-Market Extended Hours (from live 1m prepost bars)
+        # 7. Cloud-Resilient Pre-Market & Post-Market Extended Hours (meta_1d.fulldayPrice + 1m prepost bars)
         ext_data = None
-        if not is_reg_open:
+        has_prepost = bool(meta_1d.get("hasPrePostMarketData", False)) or bool(info.get("preMarketPrice") or info.get("postMarketPrice"))
+        if not is_reg_open and has_prepost:
             try:
-                if is_pre and not hist_1d.empty and pre_info.get("start"):
-                    pre_bars = hist_1d[hist_1d.index >= pre_info["start"]]["Close"].dropna()
-                    if not pre_bars.empty and float(pre_bars.iloc[-1]) > 0:
-                        raw_ext = float(pre_bars.iloc[-1])
-                        if abs(raw_ext - current_price) > 1e-5:
-                            ext_price = raw_ext / 100.0 if is_pence else raw_ext
-                            base_reg = current_price / 100.0 if is_pence else current_price
-                            ext_pct = ((ext_price - base_reg) / base_reg) * 100.0 if base_reg > 0 else 0.0
-                            ext_data = {"session": "PRE", "price": ext_price, "pct": ext_pct}
-                elif post_info.get("start") and now_utc >= post_info.get("start") and not hist_1d.empty:
-                    post_bars = hist_1d[hist_1d.index >= post_info["start"]]["Close"].dropna()
-                    if not post_bars.empty and float(post_bars.iloc[-1]) > 0:
-                        raw_ext = float(post_bars.iloc[-1])
-                        if abs(raw_ext - current_price) > 1e-5:
-                            ext_price = raw_ext / 100.0 if is_pence else raw_ext
-                            base_reg = current_price / 100.0 if is_pence else current_price
-                            ext_pct = ((ext_price - base_reg) / base_reg) * 100.0 if base_reg > 0 else 0.0
-                            ext_data = {"session": "POST", "price": ext_price, "pct": ext_pct}
+                fullday_raw = meta_1d.get("fulldayPrice")
+                raw_ext = None
+                session_lbl = None
+
+                if is_pre:
+                    session_lbl = "PRE"
+                    # Yahoo keeps hist_1d candles on yesterday's session until 09:30 ET, while updating meta_1d['fulldayPrice'] live in Pre-Market
+                    if not hist_1d.empty and pre_info.get("start"):
+                        pre_bars = hist_1d[hist_1d.index >= pre_info["start"]]["Close"].dropna()
+                        if not pre_bars.empty and float(pre_bars.iloc[-1]) > 0:
+                            raw_ext = float(pre_bars.iloc[-1])
+                    if raw_ext is None and fullday_raw and float(fullday_raw) > 0:
+                        raw_ext = float(fullday_raw)
+                    if raw_ext is None and info.get("preMarketPrice") and float(info["preMarketPrice"]) > 0:
+                        raw_ext = float(info["preMarketPrice"])
+                else:
+                    session_lbl = "POST"
+                    # Active Post-Market (16:00-20:00 ET) or Overnight/Weekend After-Hours close recap
+                    if is_post and fullday_raw and float(fullday_raw) > 0:
+                        raw_ext = float(fullday_raw)
+                    if raw_ext is None and not hist_1d.empty:
+                        if post_info.get("start") and now_utc >= post_info.get("start"):
+                            post_bars = hist_1d[hist_1d.index >= post_info["start"]]["Close"].dropna()
+                            if not post_bars.empty and float(post_bars.iloc[-1]) > 0:
+                                raw_ext = float(post_bars.iloc[-1])
+                        elif reg_t is not None:
+                            after_reg_bars = hist_1d[hist_1d.index > (pd.Timestamp(reg_t) + pd.Timedelta(minutes=1))]["Close"].dropna()
+                            if not after_reg_bars.empty and float(after_reg_bars.iloc[-1]) > 0:
+                                raw_ext = float(after_reg_bars.iloc[-1])
+                    if raw_ext is None and fullday_raw and float(fullday_raw) > 0:
+                        raw_ext = float(fullday_raw)
+                    if raw_ext is None and info.get("postMarketPrice") and float(info["postMarketPrice"]) > 0:
+                        raw_ext = float(info["postMarketPrice"])
+
+                if raw_ext is not None and session_lbl and abs(raw_ext - current_price) > 1e-4:
+                    # Align unit scale if needed
+                    if not (0.2 * current_price <= raw_ext <= 5.0 * current_price):
+                        if 0.2 * current_price <= (raw_ext / 100.0) <= 5.0 * current_price:
+                            raw_ext = raw_ext / 100.0
+                        elif 0.2 * current_price <= (raw_ext * 100.0) <= 5.0 * current_price:
+                            raw_ext = raw_ext * 100.0
+                    ext_price = raw_ext / 100.0 if is_pence else raw_ext
+                    base_reg = current_price / 100.0 if is_pence else current_price
+                    ext_pct = ((ext_price - base_reg) / base_reg) * 100.0 if base_reg > 0 else 0.0
+                    ext_data = {"session": session_lbl, "price": ext_price, "pct": ext_pct}
             except Exception:
                 ext_data = None
 
